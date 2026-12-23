@@ -538,8 +538,9 @@ def test_a_deferred_unnormalized_matrix_recovers_its_max_value(tmp_path) -> None
 
     restored = load_feature_table(tmp_path / "folio", "a").clustering("raw")
     assert restored._matrix is None
-    assert restored.max_value == expected_max  # materializes to answer
-    assert restored._matrix is not None
+    assert restored.max_value == expected_max  # read off the runs
+    assert restored._matrix is None
+    assert float(restored.similarity_matrix.max()) == expected_max
 
 
 def test_persistence_batches_reads_under_a_single_pin(tmp_path, monkeypatch) -> None:

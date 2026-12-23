@@ -2,6 +2,19 @@
 
 ## Unreleased — conformal assignment
 
+- **Consensus clustering no longer builds the cell-by-cell matrix unless something
+  reads it.** `ft.cluster` and `Clustering.restrict` keep the runs and derive the matrix
+  on first use, as a reload already did. For a `Clustering` of `COLLAPSE_MIN_CELLS`
+  (15,000) cells or more, `linkage` is built from the runs by the new
+  **`linkage_from_partitions`**: cells with the same label in every run are merged first
+  and the tree is built over the unique label patterns, weighted by size. Memory is
+  quadratic in the patterns rather than the cells (36,725 cells over 80 coarse runs:
+  1,084 patterns, about 1 GB peak where the matrix route needed over 40 GB). The tree is
+  the same up to the order tied merges are taken in; smaller clusterings keep the matrix
+  route and reproduce earlier trees exactly. `soft_labels`, `consensus_strength`,
+  `sorted_matrix` and an unnormalized `max_value` are answered from the runs too.
+  `soft_labels` on a normalized consensus whose runs dropped cells, `boundary_report`
+  and `similarity_matrix` itself still build the matrix.
 - **`ft.define_space(name, mask, columns=, scaler=, weights=, boost=, ...)`** declares a
   named space; every `space=` consumer (`cluster`, `embed`, `propagate_labels`,
   `project_labels`, `neighborhood_purity`, `triage_labels`, `boundary_report`,

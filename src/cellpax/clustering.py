@@ -1067,6 +1067,278 @@ def _normalize_inplace(running: csr_matrix, groups: np.ndarray) -> None:
     running.eliminate_zeros()
 
 
+# --------------------------------------------------------------------------- #
+# consensus read straight off the runs
+# --------------------------------------------------------------------------- #
+
+#: Below this many cells a ``Clustering`` builds its linkage the original way, from
+#: the cell-by-cell consensus matrix, so small clusterings reproduce earlier results
+#: bit for bit. At or above it the linkage is built from the runs (see
+#: :func:`linkage_from_partitions`), which gives the same tree up to the order tied
+#: merges are taken in.
+COLLAPSE_MIN_CELLS = 15_000
+
+#: The collapsed route is used only when the unique label patterns number at most
+#: this fraction of the cells; past that the pattern-by-pattern matrix is no smaller
+#: than the condensed cell-by-cell one.
+COLLAPSE_MAX_FRACTION = 0.5
+
+
+def _has_drops(groups: np.ndarray) -> bool:
+    return bool((groups < 0).any())
+
+
+def _signature_similarity(sig: np.ndarray, normalize: bool) -> np.ndarray:
+    """Co-clustering between label patterns: ``coclustering_matrix`` on unique rows.
+
+    Dense ``(m, m)`` float64, diagonal included (a pattern's similarity to another
+    cell carrying the same pattern).
+    """
+    m, n_runs = sig.shape
+    if m == 0 or n_runs == 0:
+        return np.zeros((m, m), dtype=np.float64)
+    counts = coclustering_matrix(sig, normalize=False)
+    agree = np.asarray(counts.toarray(), dtype=np.float64)
+    if not normalize:
+        return agree
+    present = (sig >= 0).astype(np.float64)
+    if present.all():
+        return agree / float(n_runs)
+    both = present @ present.T
+    out = np.zeros_like(agree)
+    np.divide(agree, both, out=out, where=both > 0)
+    return out
+
+
+def _collapse(
+    groups: np.ndarray, normalize: bool, max_value: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Group cells that are interchangeable for linkage: ``(signatures, inverse)``.
+
+    Cells with the same label in every run sit at the same distance from every other
+    cell. They can stand in for one another only if they are also at distance zero
+    from each other, which fails for cells the runs dropped (a dropped cell never
+    co-clusters, even with its twin); those stay one group per cell.
+    """
+    sig, inverse = np.unique(groups, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).ravel().astype(np.int64)
+    present = (sig >= 0).sum(axis=1)
+    if normalize:
+        self_distance = np.where(present > 0, 0.0, max_value)
+    else:
+        self_distance = max_value - present
+    apart = np.flatnonzero(self_distance[inverse] > 0)
+    if apart.size:
+        inverse[apart] = sig.shape[0] + np.arange(apart.size)
+        sig = np.vstack([sig, groups[apart]])
+        used, inverse = np.unique(inverse, return_inverse=True)
+        sig = sig[used]
+    return sig, inverse
+
+
+def _reduce(method: str, a: np.ndarray, b: np.ndarray, na: float, nb: float):
+    if method == "average":
+        return (na * a + nb * b) / (na + nb)
+    if method == "single":
+        return np.minimum(a, b)
+    return np.maximum(a, b)
+
+
+def _weighted_merges(
+    distance: np.ndarray, size: np.ndarray, method: str
+) -> list[tuple[int, int, float]]:
+    """Nearest-neighbour-chain agglomeration of weighted points.
+
+    ``distance`` is consumed. Returns ``(i, j, height)`` in the order found, which is
+    not height order; the caller sorts. Ties go to the previous chain element, as in
+    scipy, which is what guarantees the chain terminates on a matrix full of ties.
+    """
+    m = distance.shape[0]
+    np.fill_diagonal(distance, np.inf)
+    size = size.astype(np.float64).copy()
+    alive = np.ones(m, dtype=bool)
+    chain: list[int] = []
+    merges: list[tuple[int, int, float]] = []
+    start = 0
+    for _ in range(m - 1):
+        if not chain:
+            while not alive[start]:
+                start += 1
+            chain.append(start)
+        while True:
+            x = chain[-1]
+            row = distance[x]
+            if len(chain) > 1:
+                y = chain[-2]
+                best = row[y]
+            else:
+                y = -1
+                best = np.inf
+            nearest = int(np.argmin(row))
+            if row[nearest] < best:
+                y = nearest
+                best = row[nearest]
+            if len(chain) > 1 and y == chain[-2]:
+                break
+            chain.append(y)
+        chain.pop()
+        chain.pop()
+        merges.append((x, y, float(best)))
+        merged = _reduce(method, distance[x], distance[y], size[x], size[y])
+        merged[x] = np.inf
+        merged[y] = np.inf
+        distance[y, :] = merged
+        distance[:, y] = merged
+        distance[x, :] = np.inf
+        distance[:, x] = np.inf
+        size[y] += size[x]
+        alive[x] = False
+    return merges
+
+
+def _label_merges(
+    left: np.ndarray, right: np.ndarray, height: np.ndarray, n: int
+) -> np.ndarray:
+    """Leaf-pair merges, in any order, to a scipy linkage matrix."""
+    order = np.argsort(height, kind="stable")
+    parent = np.arange(2 * n - 1, dtype=np.int64)
+    count = np.ones(2 * n - 1, dtype=np.int64)
+    out = np.zeros((n - 1, 4), dtype=np.float64)
+
+    def find(node: int) -> int:
+        root = node
+        while parent[root] != root:
+            root = parent[root]
+        while parent[node] != root:
+            parent[node], node = root, parent[node]
+        return int(root)
+
+    for k, idx in enumerate(order.tolist()):
+        a, b = find(int(left[idx])), find(int(right[idx]))
+        new = n + k
+        parent[a] = parent[b] = new
+        count[new] = count[a] + count[b]
+        out[k] = (min(a, b), max(a, b), height[idx], count[new])
+    return out
+
+
+def linkage_from_partitions(
+    groups: np.ndarray,
+    *,
+    method: Literal["average", "single", "complete"] = "average",
+    normalize: bool = True,
+    max_value: float | None = None,
+    max_fraction: float = 1.0,
+) -> np.ndarray | None:
+    """Hierarchical linkage of a consensus, built from the runs instead of the matrix.
+
+    The consensus distance between two cells depends only on their labels across the
+    runs. Cells that carry the same label in every run are at distance zero from one
+    another and equidistant from everything else, so the linkage merges each such
+    group first and then treats it as one point weighted by its size. This does that
+    directly: it works on the ``m`` unique label patterns rather than the ``n``
+    cells, so memory is ``O(m**2)`` instead of ``O(n**2)``. A coarse ensemble over
+    tens of thousands of cells typically has a few thousand patterns.
+
+    The result is the linkage ``SimilarityMatrix(coclustering_matrix(groups))``
+    would give, in scipy's format over all ``n`` cells. Where distances tie (and
+    consensus distances, being fractions of a run count, tie constantly) the two can
+    take tied merges in a different order, exactly as scipy does when the same cells
+    are passed in a different order.
+
+    Parameters
+    ----------
+    groups : numpy.ndarray
+        Integer ``(n_cells, n_runs)`` membership matrix; negative marks a cell a run
+        dropped.
+    method : {"average", "single", "complete"}, default "average"
+        Linkage method.
+    normalize : bool, default True
+        Whether the consensus is the fraction of runs that kept both cells (as
+        ``coclustering_matrix(normalize=True)``) or a raw count.
+    max_value : float, optional
+        Full-agreement similarity. Defaults to 1.0 when normalized, else the largest
+        number of runs any cell was kept in.
+    max_fraction : float, default 1.0
+        Give up and return ``None`` when the unique patterns exceed this fraction of
+        the cells, for callers with a cheaper route in that case.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        ``(n_cells - 1, 4)`` scipy linkage matrix, or ``None`` when ``max_fraction``
+        was exceeded.
+    """
+    if method not in {"average", "single", "complete"}:
+        raise ValueError(
+            f"method must be 'average', 'single', or 'complete', got {method!r}"
+        )
+    groups = np.asarray(groups)
+    n = groups.shape[0]
+    if n < 2:
+        return np.zeros((0, 4), dtype=np.float64)
+    if max_value is None:
+        max_value = 1.0 if normalize else float((groups >= 0).sum(axis=1).max())
+    sig, inverse = _collapse(groups, normalize, float(max_value))
+    m = sig.shape[0]
+    if m > max_fraction * n:
+        return None
+
+    # merges inside a pattern, at height zero: every member joins the first
+    order = np.argsort(inverse, kind="stable")
+    sizes = np.bincount(inverse, minlength=m)
+    starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+    representative = order[starts]
+    rest = np.ones(n, dtype=bool)
+    rest[starts] = False
+    inner_right = order[rest]
+    inner_left = representative[inverse[inner_right]]
+
+    distance = float(max_value) - _signature_similarity(sig, normalize)
+    merges = _weighted_merges(distance, sizes, method)
+    outer = np.array([(representative[i], representative[j]) for i, j, _ in merges])
+    outer = outer.reshape(-1, 2).astype(np.int64)
+    left = np.concatenate([inner_left, outer[:, 0]])
+    right = np.concatenate([inner_right, outer[:, 1]])
+    height = np.concatenate(
+        [np.zeros(inner_left.size), np.array([h for _, _, h in merges], dtype=float)]
+    )
+    # averaging can leave a height a rounding error below zero
+    np.maximum(height, 0.0, out=height)
+    return _label_merges(left, right, height, n)
+
+
+def _cluster_sums(
+    groups: np.ndarray, codes: np.ndarray, values: list[int]
+) -> np.ndarray:
+    """Per cell, the co-clustering count summed over each label's members.
+
+    ``(n_cells, len(values))``: entry ``(i, k)`` is the number of (run, member of
+    ``values[k]``) pairs that share cell ``i``'s community, the cell itself included.
+    The row sums of ``coclustering_matrix(groups) @ indicator`` without the matrix.
+    """
+    n, n_runs = groups.shape
+    k = len(values)
+    column_of = np.full(int(max(values, default=-1)) + 2, -1, dtype=np.int64)
+    for i, value in enumerate(values):
+        column_of[value] = i
+    col = np.where(codes >= 0, column_of[np.clip(codes, 0, None)], -1)
+    sums = np.zeros((n, k), dtype=np.float64)
+    for run in range(n_runs):
+        labels = groups[:, run]
+        kept = np.flatnonzero(labels >= 0)
+        if kept.size == 0:
+            continue
+        _, community = np.unique(labels[kept], return_inverse=True)
+        n_communities = int(community.max()) + 1
+        counted = col[kept] >= 0
+        table = np.bincount(
+            community[counted] * k + col[kept][counted], minlength=n_communities * k
+        ).reshape(n_communities, k)
+        sums[kept] += table[community]
+    return sums
+
+
 @dataclass(frozen=True)
 class Partitions:
     """The individual kNN/Leiden runs behind a consensus matrix.
@@ -1787,6 +2059,40 @@ def fauxnograph_coclustering(
     ``return_partitions`` returns the runs alongside the matrix so this is checkable
     rather than guessed at.
     """
+    partitions = _leiden_partitions(
+        data,
+        n_neighbors=n_neighbors,
+        metric=metric,
+        mutual_only=mutual_only,
+        graph_type=graph_type,
+        prune=prune,
+        n_times=n_times,
+        resolution_parameter=resolution_parameter,
+        min_cluster_size=min_cluster_size,
+        seed=seed,
+        n_jobs=n_jobs,
+    )
+    matrix = coclustering_matrix(partitions.labels, normalize=normalize)
+    if not return_partitions:
+        return matrix
+    return matrix, partitions
+
+
+def _leiden_partitions(
+    data: np.ndarray,
+    *,
+    n_neighbors: int | list[int] = 30,
+    metric: str = "minkowski",
+    mutual_only: bool = False,
+    graph_type: str | Sequence[str] = "knn",
+    prune: float = 0.0,
+    n_times: int = 1,
+    resolution_parameter: float | list[float] = 1.0,
+    min_cluster_size: int = 1,
+    seed: int | None = None,
+    n_jobs: int = -1,
+) -> Partitions:
+    """The kNN/Leiden runs of :func:`fauxnograph_coclustering`, without the matrix."""
     neighbors = [n_neighbors] if isinstance(n_neighbors, int) else list(n_neighbors)
     resolutions = (
         [resolution_parameter]
@@ -1824,10 +2130,7 @@ def fauxnograph_coclustering(
             columns.extend(results)
 
     groups = np.column_stack(columns)
-    matrix = coclustering_matrix(groups, normalize=normalize)
-    if not return_partitions:
-        return matrix
-    return matrix, Partitions(
+    return Partitions(
         labels=groups,
         n_neighbors=np.array([s[1] for s in settings], dtype=np.int64),
         resolution=np.array([s[2] for s in settings], dtype=np.float64),
@@ -2049,6 +2352,8 @@ class SimilarityMatrix:
         rather than a silent allocation.
         """
         if self._linkage is None:
+            self._linkage = self._linkage_from_runs()
+        if self._linkage is None:
             n = self.similarity_matrix.shape[0]
             if n > 25_000:
                 gb = n * (n - 1) / 2 * 8 / 1e9
@@ -2069,6 +2374,14 @@ class SimilarityMatrix:
             condensed[condensed_idx] = self.max_value - vals
             self._linkage = linkage(condensed, method=self.method)
         return self._linkage
+
+    def _linkage_from_runs(self) -> np.ndarray | None:
+        """A linkage built without the matrix, when a subclass has the means."""
+        return None
+
+    def _similarity_block(self, rows: np.ndarray) -> csr_matrix:
+        """The consensus among ``rows`` only, in that order."""
+        return self.similarity_matrix[rows, :][:, rows]
 
     @property
     def leaf_order(self) -> np.ndarray:
@@ -2245,9 +2558,7 @@ class SimilarityMatrix:
         order = np.concatenate(blocks) if blocks else np.empty(0, dtype=np.int64)
         sizes = np.array([len(b) for b in blocks], dtype=np.int64)
         boundaries = np.concatenate([[0], np.cumsum(sizes)])
-        dense = np.asarray(
-            self.similarity_matrix[order, :][:, order].todense(), dtype=np.float32
-        )
+        dense = np.asarray(self._similarity_block(order).todense(), dtype=np.float32)
         cell_ids = getattr(self, "_cell_ids", None)
         return SortedMatrix(
             matrix=dense,
@@ -2281,12 +2592,19 @@ class SimilarityMatrix:
         # as Python objects, ~80 bytes against CSR's 8, and this matrix is the
         # largest thing in the session. `setdiag(0)` is structure-preserving here
         # (it only clears entries), so CSR takes it without complaint.
+        from_runs = self._strength_from_runs()
+        if from_runs is not None:
+            return from_runs
         matrix = self.similarity_matrix.copy()
         matrix.setdiag(0)
         matrix.eliminate_zeros()
         if matrix.nnz == 0:
             return np.zeros(self.shape[0], dtype=np.float64)
         return np.asarray(matrix.max(axis=1).todense(), dtype=np.float64).ravel()
+
+    def _strength_from_runs(self) -> np.ndarray | None:
+        """``consensus_strength`` without the matrix, when a subclass has the means."""
+        return None
 
     def threshold_scan(
         self,
@@ -2758,6 +3076,11 @@ class Clustering(SimilarityMatrix):
                 _n=cells.shape[0],
             )
             self._deferred = lambda: partitions.coclustering(normalize=normalized)
+            if not normalized:
+                # the matrix maximum is its largest diagonal entry: the most runs
+                # any one cell was kept in. Known without building the matrix.
+                kept = (partitions.labels >= 0).sum(axis=1)
+                self._max_value = float(kept.max()) if kept.size else 0.0
         else:
             super().__init__(
                 matrix, similarity=similarity, normalized=normalized, method=method
@@ -2829,6 +3152,48 @@ class Clustering(SimilarityMatrix):
                 min_cluster_size=min_cluster_size,
             )
         return super()._row_codes(labels, distance_threshold, min_cluster_size)
+
+    def _runs_suffice(self) -> bool:
+        """Whether to answer from the runs rather than build the consensus matrix."""
+        return (
+            self._partitions is not None
+            and self._matrix is None
+            and self._partitions.n_runs > 0
+        )
+
+    def _linkage_from_runs(self) -> np.ndarray | None:
+        if self._partitions is None or self.shape[0] < COLLAPSE_MIN_CELLS:
+            return None
+        return linkage_from_partitions(
+            self._partitions.labels,
+            method=self.method,  # type: ignore[arg-type]
+            normalize=self.normalized,
+            max_value=self.max_value,
+            max_fraction=COLLAPSE_MAX_FRACTION,
+        )
+
+    def _similarity_block(self, rows: np.ndarray) -> csr_matrix:
+        if not self._runs_suffice():
+            return super()._similarity_block(rows)
+        # normalization is pairwise, so the consensus of a subset of cells is the
+        # same subset of the full consensus
+        return coclustering_matrix(
+            self._partitions.labels[rows], normalize=self.normalized
+        )
+
+    def _strength_from_runs(self) -> np.ndarray | None:
+        if not self._runs_suffice() or self.shape[0] < COLLAPSE_MIN_CELLS:
+            return None
+        sig, inverse, counts = np.unique(
+            self._partitions.labels, axis=0, return_inverse=True, return_counts=True
+        )
+        if sig.shape[0] > COLLAPSE_MAX_FRACTION * self.shape[0]:
+            return None
+        similarity = _signature_similarity(sig, self.normalized)
+        twin = np.where(counts > 1, similarity.diagonal(), 0.0)
+        np.fill_diagonal(similarity, 0.0)
+        best = np.maximum(similarity.max(axis=1), twin)
+        return best[np.asarray(inverse).ravel()]
 
     def restrict(
         self,
@@ -2910,7 +3275,7 @@ class Clustering(SimilarityMatrix):
             "n_clusters_max": n_clusters_max,
         }
         return Clustering(
-            subset.coclustering(normalize=self.normalized),
+            None,  # derived from the narrowed runs if anything asks for it
             cell_ids=self._cell_ids,
             mask=self._mask,
             columns=self._columns,
@@ -3034,7 +3399,6 @@ class Clustering(SimilarityMatrix):
             Cell identifiers and one ``p_<cluster>`` support column per cluster.
         """
         codes = self._row_codes(labels, distance_threshold, min_cluster_size)
-        matrix = self.similarity_matrix
         names: dict[int, str] = {}
         if labels is not None and hasattr(labels, "ids"):
             names = {
@@ -3046,27 +3410,43 @@ class Clustering(SimilarityMatrix):
         n = self.shape[0]
         values = sorted({int(v) for v in np.unique(codes) if int(v) != -1})
 
-        # Every cluster's column sums in one pass: right-multiplying by the
-        # one-hot cluster indicator sums each cell's row within each cluster.
-        # Keep the indicator sparse and in the matrix's own dtype -- it has one
-        # entry per assigned cell, so the product costs O(nnz) regardless of how
-        # many clusters there are, and neither operand gets copied or upcast.
-        # The obvious versions are both traps at consensus-matrix scale: a
-        # per-cluster `matrix[:, members]` slice is O(nnz) *per cluster*, and
-        # zeroing the diagonal via `tolil(copy=True)` costs ~80 bytes a nonzero
-        # against CSR's 8 -- a 10x blow-up of a matrix that is already the
-        # largest thing in the session. Subtract the diagonal afterwards instead.
         column_of = {value: i for i, value in enumerate(values)}
-        assigned = np.flatnonzero(codes != -1)
-        indicator = csr_matrix(
-            (
-                np.ones(assigned.size, dtype=matrix.dtype),
-                (assigned, [column_of[int(v)] for v in codes[assigned]]),
-            ),
-            shape=(n, len(values)),
-        )
-        sums = np.asarray((matrix @ indicator).todense(), dtype=float)
-        diagonal = matrix.diagonal()
+        runs = self._partitions.labels if self._runs_suffice() else None
+        if runs is not None and (not self.normalized or not _has_drops(runs)):
+            # Straight from the runs: per run, count each cluster's members in every
+            # community and hand each cell its own community's counts. The matrix
+            # this replaces is n x n and, over coarse runs, fully dense. Not usable
+            # when a normalized consensus has dropped cells, since the denominator
+            # is then different for every pair.
+            sums = _cluster_sums(runs, codes, values)
+            kept = (runs >= 0).sum(axis=1).astype(float)
+            if self.normalized:
+                sums /= float(runs.shape[1])
+                diagonal = (kept > 0).astype(float)
+            else:
+                diagonal = kept
+        else:
+            matrix = self.similarity_matrix
+            # Every cluster's column sums in one pass: right-multiplying by the
+            # one-hot cluster indicator sums each cell's row within each cluster.
+            # Keep the indicator sparse and in the matrix's own dtype -- it has one
+            # entry per assigned cell, so the product costs O(nnz) regardless of how
+            # many clusters there are, and neither operand gets copied or upcast.
+            # The obvious versions are both traps at consensus-matrix scale: a
+            # per-cluster `matrix[:, members]` slice is O(nnz) *per cluster*, and
+            # zeroing the diagonal via `tolil(copy=True)` costs ~80 bytes a nonzero
+            # against CSR's 8 -- a 10x blow-up of a matrix that is already the
+            # largest thing in the session. Subtract the diagonal afterwards instead.
+            assigned = np.flatnonzero(codes != -1)
+            indicator = csr_matrix(
+                (
+                    np.ones(assigned.size, dtype=matrix.dtype),
+                    (assigned, [column_of[int(v)] for v in codes[assigned]]),
+                ),
+                shape=(n, len(values)),
+            )
+            sums = np.asarray((matrix @ indicator).todense(), dtype=float)
+            diagonal = matrix.diagonal()
 
         for value in values:
             members = np.flatnonzero(codes == value)

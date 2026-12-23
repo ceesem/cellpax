@@ -2360,7 +2360,7 @@ class FeatureTable:
         clustering numbered consistently; without it each cut numbers clusters in
         whatever order the dendrogram happens to produce.
         """
-        from cellpax.clustering import Clustering, fauxnograph_coclustering
+        from cellpax.clustering import Clustering, _leiden_partitions
 
         cols = self._resolve_columns(columns)
         # the space seed keeps the user's value (None = deterministic full-SVD fit,
@@ -2430,9 +2430,8 @@ class FeatureTable:
                 self.features(mask, scaled=True, columns=cols)
             )
             space_label = fitted.label
-        matrix, partitions = fauxnograph_coclustering(
+        partitions = _leiden_partitions(
             data,
-            return_partitions=True,
             n_neighbors=list(n_neighbors)
             if isinstance(n_neighbors, (list, tuple))
             else n_neighbors,
@@ -2445,7 +2444,6 @@ class FeatureTable:
             n_times=n_times,
             min_cluster_size=min_cluster_size,
             mutual_only=mutual_only,
-            normalize=normalize,
             seed=resolved_seed,
             n_jobs=n_jobs,
         )
@@ -2478,7 +2476,7 @@ class FeatureTable:
             frame = self._df.filter(self.mask_series(mask))
             order_values = frame[order_by].cast(pl.Float64).to_numpy()
         result = Clustering(
-            matrix,
+            None,  # the consensus is derived from the runs only if something reads it
             cell_ids=self._cell_ids(mask),
             mask=mask or _DEFAULT_MASK,
             columns=tuple(cols),
