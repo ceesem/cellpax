@@ -44,6 +44,21 @@ Tables from separate datasets, harmonized into one space (see the guide's
 
 ::: cellpax.datasets.join_datasets
 
+Alignments over all features together, for `join_datasets(align=...)` and
+`FeatureTable.realign`; subclass the first two to plug in your own:
+
+::: cellpax.alignment.Alignment
+
+::: cellpax.alignment.FittedAlignment
+
+::: cellpax.alignment.Coral
+
+::: cellpax.alignment.AnchoredCoral
+
+::: cellpax.alignment.LinearAlignment
+
+::: cellpax.alignment.Precomputed
+
 ::: cellpax.diagnostics.dataset_mixing
 
 ::: cellpax.validate.cross_dataset_classification

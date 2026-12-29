@@ -2,6 +2,23 @@
 
 ## Unreleased — conformal assignment
 
+- **`join_datasets(align=...)`** aligns all features together instead of one at a time,
+  so how they vary together is matched too. **`Coral`** matches overall covariance;
+  **`AnchoredCoral`** uses within-group statistics of the groups named by `strata=` and
+  fixes the rotation from their means; **`Precomputed`** takes coordinates made
+  elsewhere; any **`Alignment`** subclass plugs in, including one whose output is a
+  latent space (`output = "latent"`). `symmetric=True` aligns in every direction and
+  keeps a copy of the features in each dataset's units (`ft.aligned_columns`). The
+  datasets share one list of `ihs`-transformed features. `scaler_factory=` is now
+  optional: pass it or `align=`.
+- **`ft.realign(mask, align=...)`** aligns again within one group of cells, as a new
+  table. `harmonize` replays every step, and the fitted maps are saved.
+- **`join_datasets(mask=, units=)`** join a subset of cells, and bring features held in
+  different units onto one before any transform.
+- **`ft.cluster(balance=, prior=, prior_strength=)`**: a neighbour graph with an equal
+  share of neighbours from each dataset, and labels that nudge its edge weights.
+  `kneighbor_graph` takes `groups=`. **`ft.add_balanced_mask`** draws equal numbers of
+  cells per dataset, to fit a space on.
 - **Consensus clustering no longer builds the cell-by-cell matrix unless something
   reads it.** `ft.cluster` and `Clustering.restrict` keep the runs and derive the matrix
   on first use, as a reload already did. For a `Clustering` of `COLLAPSE_MIN_CELLS`

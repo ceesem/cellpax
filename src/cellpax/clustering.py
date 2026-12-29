@@ -529,8 +529,66 @@ GRAPH_TYPES: tuple[str, ...] = ("knn", "knn_distance", "snn_jaccard", "umap_fuzz
 _logger = logging.getLogger("cellpax.clustering")
 
 
+def _balanced_neighbor_arrays(
+    data: np.ndarray, n_neighbors: int, metric: str, groups: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(distances, indices)`` with an equal share of neighbours from every group.
+
+    Each row gets its ``n_neighbors // n_groups`` nearest rows of each group, itself
+    excluded, nearest first.
+    """
+    names = np.unique(groups)
+    if len(names) < 2:
+        raise ValueError(f"balance needs at least two groups, got {names.tolist()}")
+    share = n_neighbors // len(names)
+    if share < 1:
+        raise ValueError(
+            f"n_neighbors={n_neighbors} leaves no neighbours for each of "
+            f"{len(names)} groups"
+        )
+    rows = np.arange(len(data))[:, None]
+    distances, indices = [], []
+    for name in names:
+        pool = np.flatnonzero(groups == name)
+        if len(pool) <= share:
+            raise ValueError(
+                f"group {name!r} has {len(pool)} cells, too few for {share} "
+                f"neighbours each"
+            )
+        finder = NearestNeighbors(n_neighbors=share + 1, metric=metric)
+        found, local = finder.fit(data[pool]).kneighbors(data)
+        found_rows = pool[local]
+        keep = np.argsort(found_rows == rows, axis=1, kind="stable")[:, :share]
+        distances.append(found[rows, keep])
+        indices.append(found_rows[rows, keep])
+    distance, index = np.hstack(distances), np.hstack(indices)
+    order = np.argsort(distance, axis=1, kind="stable")
+    return distance[rows, order], index[rows, order]
+
+
+def _apply_prior(graph: ig.Graph, codes: np.ndarray, strength: float) -> ig.Graph:
+    """Reweight edges by whether their cells share a prior label.
+
+    ``codes`` is an integer per cell, negative for no label. Same-label edges are
+    multiplied by ``1 + strength`` and different-label edges divided by it; an edge
+    touching an unlabelled cell keeps its weight.
+    """
+    edges = np.asarray(graph.get_edgelist(), dtype=np.int64).reshape(-1, 2)
+    weights = (
+        np.asarray(graph.es["weight"], dtype=float)
+        if "weight" in graph.es.attributes()
+        else np.ones(len(edges))
+    )
+    a, b = codes[edges[:, 0]], codes[edges[:, 1]]
+    known = (a >= 0) & (b >= 0)
+    weights[known & (a == b)] *= 1 + strength
+    weights[known & (a != b)] /= 1 + strength
+    graph.es["weight"] = weights.tolist()
+    return graph
+
+
 def _neighbor_arrays(
-    data: np.ndarray, n_neighbors: int, metric: str
+    data: np.ndarray, n_neighbors: int, metric: str, groups: np.ndarray | None = None
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(distances, indices)`` of each row's ``n_neighbors`` neighbours, self removed.
 
@@ -540,6 +598,8 @@ def _neighbor_arrays(
     A stable argsort over the is-self mask moves self to the end while preserving
     distance order, so exactly ``n_neighbors`` genuine neighbours survive per row.
     """
+    if groups is not None:
+        return _balanced_neighbor_arrays(data, n_neighbors, metric, groups)
     finder = NearestNeighbors(n_neighbors=n_neighbors + 1, metric=metric)
     finder.fit(data)
     distances, indices = finder.kneighbors(data)
@@ -719,6 +779,7 @@ def kneighbor_graph(
     graph_type: GraphType = "knn",
     *,
     prune: float = 0.0,
+    groups: np.ndarray | None = None,
 ) -> ig.Graph:
     """Build an undirected neighbour graph from a feature matrix.
 
@@ -738,6 +799,10 @@ def kneighbor_graph(
     prune : float, default 0.0
         Jaccard floor for ``'snn_jaccard'``: edges at or below it are dropped. Ignored by
         every other weighting. Seurat uses ``1/15``.
+    groups : numpy.ndarray, optional
+        One group per row, typically the dataset each cell came from. Every cell then
+        takes ``n_neighbors // n_groups`` neighbours from each group instead of its
+        nearest ``n_neighbors`` overall.
 
     Returns
     -------
@@ -785,9 +850,12 @@ def kneighbor_graph(
 
     if graph_type == "knn":
         # Kept verbatim: this is the historical path and its output is pinned by tests.
-        finder = NearestNeighbors(n_neighbors=n_neighbors + 1, metric=metric)
-        finder.fit(data)
-        _, indices = finder.kneighbors(data)
+        if groups is None:
+            finder = NearestNeighbors(n_neighbors=n_neighbors + 1, metric=metric)
+            finder.fit(data)
+            _, indices = finder.kneighbors(data)
+        else:
+            _, indices = _neighbor_arrays(data, n_neighbors, metric, groups)
         edges = [
             (i, neighbor)
             for i, neighbors in enumerate(indices)
@@ -799,7 +867,7 @@ def kneighbor_graph(
         graph = graph.as_undirected(mode=mode)
         n_degenerate = 0
     else:
-        distances, indices = _neighbor_arrays(data, n_neighbors, metric)
+        distances, indices = _neighbor_arrays(data, n_neighbors, metric, groups)
         # Independent of the weighting: a cell whose whole neighbourhood sits at
         # distance 0 has duplicate feature rows, and neither rho_i nor a local bandwidth
         # means anything for it.
@@ -2091,6 +2159,9 @@ def _leiden_partitions(
     min_cluster_size: int = 1,
     seed: int | None = None,
     n_jobs: int = -1,
+    groups: np.ndarray | None = None,
+    prior: np.ndarray | None = None,
+    prior_strength: float = 0.0,
 ) -> Partitions:
     """The kNN/Leiden runs of :func:`fauxnograph_coclustering`, without the matrix."""
     neighbors = [n_neighbors] if isinstance(n_neighbors, int) else list(n_neighbors)
@@ -2116,7 +2187,10 @@ def _leiden_partitions(
                 mutual_only=mutual_only,
                 graph_type=kind,  # type: ignore[arg-type]
                 prune=prune,
+                groups=groups,
             )
+            if prior is not None and prior_strength:
+                _apply_prior(graph, prior, prior_strength)
             jobs = []
             for resolution in resolutions:
                 for _ in range(n_times):
