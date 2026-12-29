@@ -1686,6 +1686,83 @@ propagates exactly as before.
   `save`/`load`. Any other scaler works in a session, but `join_datasets` warns that
   `save` will refuse it.
 
+### Aligning features together
+
+A scaler per feature matches each feature's distribution but not how features vary
+together, and that is often what is left between two datasets. `align=` fits a map over
+all of them instead:
+
+```python
+import cellpax as cpx
+
+ft = cpx.join_datasets(
+    {"v1dd": v1dd, "minnie": minnie},
+    align=cpx.AnchoredCoral(),
+    strata="subclass",      # groups the datasets share; null where a cell has none
+    symmetric=True,         # keep a copy of the features in each dataset's units
+    units={"minnie": {"soma_to_nucleus_center_dist": 1e-3}},  # nm to µm
+)
+ft.add_balanced_mask("even")                    # equal numbers per dataset
+space = ft.space("even", columns="dendrite", feature_weights=...)
+ft.cluster(space=space, balance="dataset", graph_type="snn_jaccard", ...)
+
+basket = ft.realign("Basket", align=cpx.AnchoredCoral(), strata="fine_group")
+```
+
+- **`AnchoredCoral`** measures means and covariances inside the shared groups, so a
+  difference in composition is not mistaken for one in measurement. **`Coral`** needs no
+  labels but has that weakness.
+- **Check it on a type it was not given.** `AnchoredCoral` matches its anchors closely
+  almost by construction, so agreement there says little. It carries over to other types
+  when the datasets share many groups; with only a few, `Coral` or a per-feature scaler
+  can do as well or better. Set one type's labels to null, join, and compare that type
+  across the datasets.
+- **`clip=`** limits outliers only while the map is being estimated. Cells are never
+  clipped, so rare types and cells outside `fit_mask` keep their spread.
+- **`symmetric=True`** matters because the reference decides, through its spreads and
+  correlations, which cells count as near. The other copies are named
+  `<feature>__in_<dataset>` and every collection spans them all, so clustering on a
+  collection weighs the directions equally. `ft.aligned_columns(reference=...)` picks one.
+- **Transforms** apply before the alignment, from one list: a feature any dataset has
+  under `ihs` is aligned on that scale in all of them. That makes units matter, so give
+  `units=` where they differ. Values are stored in raw units.
+- **`realign`** fits a second alignment within a mask, on top of the first.
+- `ft.harmonize(new_cells, "minnie")` replays every step. Every aligned feature must be
+  finite, as when joining.
+
+### Bringing your own alignment
+
+An alignment is two small classes. `fit` gets each dataset's fit cells as a finite
+matrix; the object it returns maps any cell of any dataset:
+
+```python
+class VAE(cpx.Alignment):
+    output = "latent"           # or "features" for decoded values
+
+    def __init__(self, model):
+        self.model = model
+
+    def fit(self, X, columns, *, reference, strata=None):
+        return FittedVAE(self.model)
+
+class FittedVAE(cpx.FittedAlignment):
+    def __init__(self, model):
+        self.model = model
+        self.columns = [f"z{i}" for i in range(model.n_latent)]
+
+    def transform(self, X, dataset):
+        return self.model.encode(X, batch=dataset)
+```
+
+With `output = "latent"` the latent axes become the table's features, unscaled, and the
+original features stay as plain columns. With `output = "features"`, `transform` can
+encode a cell and decode it as if it came from `reference`; `symmetric=True` then calls
+`fit` once per dataset and gives a decoded copy in each one's units. Set `kind` and
+implement `to_state`/`from_state` for `harmonize` to work after a reload. Arrays of any
+shape are stored, and come back as `float64`. Import the module defining the class before
+loading; if you forget, the stored fit is kept, even through another save. To try an
+embedding without writing either class, pass `cpx.Precomputed({"v1dd": frame, ...})`.
+
 ### Stratifying by subclass
 
 A single per-feature map fails when the batch effect changes direction between cell

@@ -1126,3 +1126,177 @@ def test_boundary_report_demands_a_space_for_external_space_runs() -> None:
     with pytest.raises(ValueError, match="externally supplied space"):
         ft.boundary_report("run", labels=lbl)
     assert ft.boundary_report("run", labels=lbl, space=space).height >= 1
+
+
+# -- consensus read straight off the runs ---------------------------------------
+
+
+def _coarse_runs(n: int = 400, n_runs: int = 12, seed: int = 0) -> np.ndarray:
+    """Runs over a few noisy blocks: many cells share a label pattern, as coarse
+    Leiden runs over a large population do."""
+    rng = np.random.default_rng(seed)
+    block = rng.integers(0, 5, size=n)
+    runs = np.empty((n, n_runs), dtype=np.int64)
+    for r in range(n_runs):
+        merge = rng.permutation(5) % rng.integers(2, 6)
+        runs[:, r] = merge[block]
+        flip = rng.random(n) < 0.03
+        runs[flip, r] = rng.integers(0, merge.max() + 1, size=int(flip.sum()))
+    return runs
+
+
+def _cophenetic(link: np.ndarray) -> np.ndarray:
+    from scipy.cluster.hierarchy import cophenet
+
+    return cophenet(link)
+
+
+@pytest.mark.parametrize("method", ["average", "single", "complete"])
+def test_linkage_from_partitions_matches_the_matrix_linkage(method) -> None:
+    """Without ties the tree is identical; unequal repeats of distinct points make
+    the collapse do real work (weights matter for average linkage)."""
+    from scipy.cluster.hierarchy import is_valid_linkage, linkage
+    from scipy.spatial.distance import pdist, squareform
+
+    import cellpax.clustering as cc
+
+    rng = np.random.default_rng(1)
+    points = rng.normal(size=(60, 4))
+    repeats = rng.integers(1, 9, size=60)
+    cells = np.repeat(np.arange(60), repeats)
+    rng.shuffle(cells)
+
+    expected = linkage(pdist(points[cells]), method=method)
+    merges = cc._weighted_merges(
+        squareform(pdist(points)), np.bincount(cells, minlength=60), method
+    )
+    # the same assembly linkage_from_partitions does, on a tie-free distance
+    order = np.argsort(cells, kind="stable")
+    sizes = np.bincount(cells, minlength=60)
+    starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+    rep = order[starts]
+    rest = np.ones(len(cells), dtype=bool)
+    rest[starts] = False
+    left = np.concatenate([rep[cells[order[rest]]], [rep[i] for i, _, _ in merges]])
+    right = np.concatenate([order[rest], [rep[j] for _, j, _ in merges]])
+    height = np.concatenate([np.zeros(rest.sum()), [h for _, _, h in merges]])
+    got = cc._label_merges(left, right, height, len(cells))
+
+    assert is_valid_linkage(got)
+    np.testing.assert_allclose(_cophenetic(got), _cophenetic(expected), atol=1e-12)
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+@pytest.mark.parametrize("drops", [False, True])
+def test_linkage_from_partitions_on_real_runs(normalize, drops) -> None:
+    """On consensus distances (all ties) the merge heights still agree, and so does
+    every flat cut well clear of a tie."""
+    from scipy.cluster.hierarchy import fcluster, is_valid_linkage
+
+    from cellpax.clustering import coclustering_matrix, linkage_from_partitions
+
+    runs = _coarse_runs()
+    if drops:
+        rng = np.random.default_rng(3)
+        runs[rng.random(runs.shape) < 0.02] = -1
+    matrix = SimilarityMatrix(
+        coclustering_matrix(runs, normalize=normalize), normalized=normalize
+    )
+    got = linkage_from_partitions(runs, normalize=normalize, max_value=matrix.max_value)
+    assert is_valid_linkage(got)
+    assert got.shape == matrix.linkage.shape
+    # the top of the tree is the block structure, far from any tie
+    for k in (2, 3):
+        a = fcluster(matrix.linkage, k, criterion="maxclust")
+        b = fcluster(got, k, criterion="maxclust")
+        assert len(set(zip(a.tolist(), b.tolist()))) == len(set(a.tolist()))
+    np.testing.assert_allclose(got[-3:, 2], matrix.linkage[-3:, 2], atol=1e-6)
+
+
+def test_linkage_from_partitions_declines_when_nothing_collapses() -> None:
+    from cellpax.clustering import linkage_from_partitions
+
+    runs = np.arange(40).reshape(40, 1) % 37  # nearly every cell its own pattern
+    assert linkage_from_partitions(runs, max_fraction=0.5) is None
+    assert linkage_from_partitions(runs).shape == (39, 4)
+
+
+def test_cluster_and_restrict_do_not_build_the_matrix() -> None:
+    ft = _table()
+    clus = ft.cluster("core", resolution=[0.5, 1.0], **_PARAMS)
+    assert clus._matrix is None
+    narrowed = clus.restrict(resolution_max=0.5)
+    assert narrowed._matrix is None
+    # and it is the same consensus when something does read it
+    np.testing.assert_allclose(
+        narrowed.similarity_matrix.toarray(),
+        narrowed.partitions.coclustering(normalize=True).toarray(),
+    )
+
+
+@pytest.mark.parametrize("normalize", [True, False])
+def test_large_clustering_answers_from_the_runs(monkeypatch, normalize) -> None:
+    """Past COLLAPSE_MIN_CELLS, linkage, soft labels, strength and the sorted block
+    come from the runs, match the matrix route, and never build the matrix."""
+    import cellpax.clustering as cc
+
+    runs = _coarse_runs()
+    parts = cc.Partitions(
+        labels=runs,
+        n_neighbors=np.full(runs.shape[1], 15),
+        resolution=np.full(runs.shape[1], 1.0),
+    )
+    ids = np.arange(runs.shape[0])
+
+    def build():
+        return Clustering(
+            None, cell_ids=ids, mask="all", normalized=normalize, partitions=parts
+        )
+
+    reference = build()  # below the gate: the matrix route
+    reference.similarity_matrix
+    codes = reference.cluster_labels(0.6)
+
+    monkeypatch.setattr(cc, "COLLAPSE_MIN_CELLS", 10)
+    lean = build()
+    np.testing.assert_allclose(
+        lean.linkage[-3:, 2], reference.linkage[-3:, 2], atol=1e-6
+    )
+    np.testing.assert_allclose(
+        lean.soft_labels(codes).drop("cell_id").to_numpy(),
+        reference.soft_labels(codes).drop("cell_id").to_numpy(),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        lean.consensus_strength(), reference.consensus_strength(), atol=1e-6
+    )
+    # rows within a block follow each tree's own leaf order, which ties may permute
+    block = lean.sorted_matrix(codes)
+    np.testing.assert_allclose(
+        block.matrix,
+        reference.similarity_matrix[block.order, :][:, block.order].toarray(),
+    )
+    assert lean.max_value == reference.max_value
+    assert lean._matrix is None
+
+
+def test_soft_labels_fall_back_to_the_matrix_when_runs_dropped_cells() -> None:
+    import cellpax.clustering as cc
+
+    runs = _coarse_runs()
+    runs[np.random.default_rng(5).random(runs.shape) < 0.02] = -1
+    parts = cc.Partitions(
+        labels=runs,
+        n_neighbors=np.full(runs.shape[1], 15),
+        resolution=np.full(runs.shape[1], 1.0),
+    )
+    clus = Clustering(
+        None,
+        cell_ids=np.arange(len(runs)),
+        mask="all",
+        normalized=True,
+        partitions=parts,
+    )
+    codes = np.arange(len(runs)) % 3
+    clus.soft_labels(codes)
+    assert clus._matrix is not None  # pair-specific denominators need it

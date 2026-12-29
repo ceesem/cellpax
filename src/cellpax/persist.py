@@ -18,6 +18,7 @@ description (cell/feature counts, mask, linkage method, …) so a folio browsed 
     <name>/settings/<c>          which setting each of those runs came from
     <name>/space/<key>           a frozen scaling + PCA, as explicit parameters
     <name>/dataset_scaler/<i>    a joined table's per-dataset scaler, as parameters
+    <name>/alignment/<i>         a joined table's fitted alignment, as arrays
     <name>/clustering/<c>        consensus matrix as (row, col, value) triplets (v1)
 
 Version 2 stores the *runs* rather than the consensus matrix they imply. The matrix is
@@ -416,17 +417,20 @@ def save_feature_table(
         _save_feature_table(table, folio, name, overwrite=overwrite)
 
 
-def _dataset_records(table: Any) -> tuple[dict[str, Any] | None, list[pl.DataFrame]]:
-    """A joined table's per-dataset scalers as manifest records plus array frames.
+def _dataset_records(
+    table: Any,
+) -> tuple[dict[str, Any] | None, list[pl.DataFrame], list[pl.DataFrame]]:
+    """A joined table's scalers and alignments as manifest records plus array frames.
 
     Built before anything is written, so a scaler that cannot be recorded fails the save
     up front instead of leaving a half-written analysis behind.
     """
+    from cellpax.alignment import _fitted_records
     from cellpax.space import _scaler_records
 
     join = getattr(table, "_join", None)
     if join is None:
-        return None, []
+        return None, [], []
     scalers: list[dict[str, Any]] = []
     frames: list[pl.DataFrame] = []
     for index, ((dataset, stratum), fitted) in enumerate(join.scalers.items()):
@@ -442,7 +446,36 @@ def _dataset_records(table: Any) -> tuple[dict[str, Any] | None, list[pl.DataFra
             {"dataset": dataset, "stratum": stratum, "item": index, "scaler": meta}
         )
         frames.append(_arrays_frame(arrays))
+    stages: list[list[dict[str, Any]]] = []
+    alignment_frames: list[pl.DataFrame] = []
+    for views in join.stages:
+        stages.append([])
+        for view in views:
+            fitted_record, arrays = _fitted_records(view.fitted)
+            if (
+                fitted_record["kind"] is None
+                and "computed outside" not in (fitted_record["reason"])
+            ):
+                warnings.warn(
+                    f"{fitted_record['reason']}: the table saves, but after a reload "
+                    f"harmonize() cannot bring new cells into it",
+                    stacklevel=2,
+                )
+            stages[-1].append(
+                {
+                    "reference": view.reference,
+                    "inputs": list(view.inputs),
+                    "outputs": list(view.outputs),
+                    "ihs": [bool(on) for on in view.ihs],
+                    "latent": bool(view.latent),
+                    "fitted": fitted_record,
+                    "item": len(alignment_frames),
+                }
+            )
+            alignment_frames.append(_arrays_frame(arrays))
     record = {
+        "units": {d: dict(factors) for d, factors in join.units.items()},
+        "stages": stages,
         "column": join.column,
         "source_id_column": join.source_id_column,
         "stratum_column": join.stratum_column,
@@ -451,13 +484,13 @@ def _dataset_records(table: Any) -> tuple[dict[str, Any] | None, list[pl.DataFra
         "entries": [dict(entry) for entry in join.entries],
         "scalers": scalers,
     }
-    return record, frames
+    return record, frames, alignment_frames
 
 
 def _save_feature_table(
     table: Any, folio: DataFolio, name: str, *, overwrite: bool
 ) -> None:
-    datasets, dataset_frames = _dataset_records(table)
+    datasets, dataset_frames, alignment_frames = _dataset_records(table)
     n_masks = sum(1 for c in table._df.columns if c.startswith("_mask_"))
     folio.add(
         f"{name}/table",
@@ -578,6 +611,13 @@ def _save_feature_table(
             ),
             overwrite=overwrite,
         )
+    for item, frame in enumerate(alignment_frames):
+        folio.add(
+            f"{name}/alignment/{item}",
+            frame,
+            description=f"{name!r} fitted alignment {item} of a joined table",
+            overwrite=overwrite,
+        )
 
     manifest = {
         "kind": _KIND,
@@ -686,6 +726,11 @@ def _load_feature_table(folio: DataFolio, name: str, *, scaler_factory: Any) -> 
         frame_paths += [
             f"{name}/dataset_scaler/{record['item']}" for record in datasets["scalers"]
         ]
+        frame_paths += [
+            f"{name}/alignment/{view['item']}"
+            for views in datasets.get("stages", [])
+            for view in views
+        ]
     for cname, meta in manifest.get("clusterings", {}).items():
         if meta.get("cell_ids_stored"):
             frame_paths.append(f"{name}/cellids/{cname}")
@@ -753,6 +798,8 @@ def _load_feature_table(folio: DataFolio, name: str, *, scaler_factory: Any) -> 
         ft._space_cache[key] = space
 
     if datasets is not None:
+        from cellpax.alignment import _fitted_from_records
+        from cellpax.datasets import _View
         from cellpax.featuretable import _DatasetJoin
         from cellpax.space import _scaler_from_records
 
@@ -770,6 +817,24 @@ def _load_feature_table(folio: DataFolio, name: str, *, scaler_factory: Any) -> 
                 )
                 for record in datasets["scalers"]
             },
+            units=datasets.get("units", {}),
+            stages=[
+                [
+                    _View(
+                        reference=view["reference"],
+                        inputs=list(view["inputs"]),
+                        outputs=list(view["outputs"]),
+                        ihs=list(view["ihs"]),
+                        latent=view["latent"],
+                        fitted=_fitted_from_records(
+                            view["fitted"],
+                            _frame_arrays(frames[f"{name}/alignment/{view['item']}"]),
+                        ),
+                    )
+                    for view in views
+                ]
+                for views in datasets.get("stages", [])
+            ],
         )
 
     for cname, meta in manifest["clusterings"].items():

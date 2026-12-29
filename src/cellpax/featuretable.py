@@ -26,7 +26,7 @@ import warnings
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -37,6 +37,7 @@ from cellpax.space import FittedSpace
 if TYPE_CHECKING:
     from anndata import AnnData
 
+    from cellpax.alignment import Alignment, FittedAlignment
     from cellpax.assign import Assignment
     from cellpax.bridge import TransferBridge
     from cellpax.clustering import Clustering, SimilarityMatrix
@@ -276,10 +277,21 @@ class _DatasetJoin:
     features: list[str]
     entries: list[dict[str, Any]]
     scalers: dict[tuple[str, str | None], FittedScaler]
+    units: dict[str, dict[str, float]] = field(default_factory=dict)
+    """Factors applied to a dataset's raw features before anything else."""
+    stages: list[list[Any]] = field(default_factory=list)
+    """The alignments applied, in order; each is a list of ``datasets._View``."""
 
     @property
     def datasets(self) -> list[str]:
         return [entry["name"] for entry in self.entries]
+
+    @property
+    def views(self) -> list[tuple[str, list[str]]]:
+        """``(reference, columns)`` of each copy of the features; the first is primary."""
+        if not self.stages:
+            return [(self.reference, list(self.features))]
+        return [(view.reference, list(view.outputs)) for view in self.stages[-1]]
 
 
 @dataclass
@@ -2173,6 +2185,17 @@ class FeatureTable:
 
     # -- clustering ------------------------------------------------------------
 
+    def _group_values(
+        self, column: str, mask: str | None, *, allow_null: bool = False
+    ) -> np.ndarray:
+        """A column's values over a mask, as strings, for grouping its cells."""
+        if column not in self._df.columns:
+            raise KeyError(f"unknown column {column!r}")
+        values = self._df.filter(self.mask_series(mask))[column].cast(pl.String)
+        if values.null_count() and not allow_null:
+            raise ValueError(f"{values.null_count()} cells have no {column!r}")
+        return np.asarray(values.to_list(), dtype=object if allow_null else str)
+
     @_accepts_space_name("mask")
     def cluster(
         self,
@@ -2200,6 +2223,9 @@ class FeatureTable:
         order_by: str | None = None,
         order_agg: Literal["mean", "median"] = "mean",
         order_ascending: bool = True,
+        balance: str | None = None,
+        prior: str | None = None,
+        prior_strength: float = 1.0,
     ) -> "Clustering":
         """Consensus-cluster a mask's scaled features into a ``Clustering``.
 
@@ -2268,6 +2294,18 @@ class FeatureTable:
             How ``order_by`` is aggregated within a cluster.
         order_ascending : bool, default True
             Direction of that ordering, so cluster 0 is the smallest by default.
+        balance : str, optional
+            Column of groups, typically a joined table's dataset column. Every cell takes
+            ``n_neighbors // n_groups`` of its neighbours from each group rather than its
+            nearest overall, so a small offset between datasets cannot make a cluster of
+            its own. A type only one dataset has still tends to come out, with a minority
+            of the other dataset's cells in it.
+        prior : str, optional
+            Column of labels that nudge the graph, null where a cell has none. Edges
+            between cells with the same label are multiplied by ``1 + prior_strength``,
+            edges between different labels divided by it, and the rest left alone.
+        prior_strength : float, default 1.0
+            How hard ``prior`` pulls; ``0`` ignores it.
 
         Returns
         -------
@@ -2360,7 +2398,7 @@ class FeatureTable:
         clustering numbered consistently; without it each cut numbers clusters in
         whatever order the dendrogram happens to produce.
         """
-        from cellpax.clustering import Clustering, fauxnograph_coclustering
+        from cellpax.clustering import Clustering, _leiden_partitions
 
         cols = self._resolve_columns(columns)
         # the space seed keeps the user's value (None = deterministic full-SVD fit,
@@ -2430,9 +2468,20 @@ class FeatureTable:
                 self.features(mask, scaled=True, columns=cols)
             )
             space_label = fitted.label
-        matrix, partitions = fauxnograph_coclustering(
+        if prior_strength < 0:
+            raise ValueError(f"prior_strength must be >= 0, got {prior_strength}")
+        groups = None if balance is None else self._group_values(balance, mask)
+        codes = None
+        if prior is not None:
+            values = self._group_values(prior, mask, allow_null=True)
+            known = sorted({v for v in values if v is not None})
+            code = {v: i for i, v in enumerate(known)}
+            codes = np.array([code.get(v, -1) for v in values], dtype=np.int64)
+        partitions = _leiden_partitions(
             data,
-            return_partitions=True,
+            groups=groups,
+            prior=codes,
+            prior_strength=prior_strength,
             n_neighbors=list(n_neighbors)
             if isinstance(n_neighbors, (list, tuple))
             else n_neighbors,
@@ -2445,7 +2494,6 @@ class FeatureTable:
             n_times=n_times,
             min_cluster_size=min_cluster_size,
             mutual_only=mutual_only,
-            normalize=normalize,
             seed=resolved_seed,
             n_jobs=n_jobs,
         )
@@ -2471,6 +2519,10 @@ class FeatureTable:
             "space": space_label,
             "seed": resolved_seed,
         }
+        if balance is not None:
+            params["balance"] = balance
+        if prior is not None:
+            params |= {"prior": prior, "prior_strength": float(prior_strength)}
         order_values = None
         if order_by is not None:
             if order_by not in self._df.columns:
@@ -2478,7 +2530,7 @@ class FeatureTable:
             frame = self._df.filter(self.mask_series(mask))
             order_values = frame[order_by].cast(pl.Float64).to_numpy()
         result = Clustering(
-            matrix,
+            None,  # the consensus is derived from the runs only if something reads it
             cell_ids=self._cell_ids(mask),
             mask=mask or _DEFAULT_MASK,
             columns=tuple(cols),
@@ -4935,7 +4987,9 @@ class FeatureTable:
         cls,
         tables: "Mapping[str, FeatureTable]",
         *,
-        scaler_factory: Any,
+        scaler_factory: Any = None,
+        align: "Alignment | None" = None,
+        symmetric: bool = False,
         reference: str | None = None,
         strata: "str | Mapping[str, str] | None" = None,
         stratum_column: str = "stratum",
@@ -4947,6 +5001,8 @@ class FeatureTable:
         source_id_column: str | None = None,
         dataset_masks: bool = True,
         output_scaler_factory: Any = None,
+        mask: "str | Mapping[str, str | None] | None" = None,
+        units: "Mapping[str, Mapping[str, float]] | None" = None,
         seed: int = 0,
     ) -> "FeatureTable":
         """Join tables from different datasets into one harmonized table.
@@ -4958,8 +5014,14 @@ class FeatureTable:
         ----------
         tables : mapping of str to FeatureTable
             Dataset name → table, at least two.
-        scaler_factory : callable
-            Zero-argument factory for invertible per-dataset scalers.
+        scaler_factory : callable, optional
+            Zero-argument factory for invertible per-dataset scalers. Give this or
+            ``align``.
+        align : Alignment, optional
+            Alignment over all features together, e.g. :class:`~cellpax.AnchoredCoral`.
+        symmetric : bool, default False
+            With ``align``: align in every direction and keep a copy of the features in
+            each dataset's units.
         reference : str, optional
             Dataset whose units the joined table uses; defaults to the first.
         strata : str or mapping of str to str, optional
@@ -4982,6 +5044,10 @@ class FeatureTable:
             Add one mask per dataset.
         output_scaler_factory : callable, optional
             The joined table's own scaler factory; default ``StandardScaler``.
+        mask : str or mapping of str to str or None, optional
+            Join only these cells, shared or per dataset.
+        units : mapping of str to mapping of str to float, optional
+            Per dataset, factors to multiply raw features by first.
         seed : int, default 0
             Seed of the joined table.
 
@@ -4995,6 +5061,10 @@ class FeatureTable:
         return _join_datasets(
             tables,
             scaler_factory=scaler_factory,
+            align=align,
+            symmetric=symmetric,
+            mask=mask,
+            units=units,
             reference=reference,
             strata=strata,
             stratum_column=stratum_column,
@@ -6075,7 +6145,11 @@ class FeatureTable:
         its own fitted scaler, then the reference's inverse, per stratum. Cells from the
         reference pass through unchanged. Nothing is re-fit, so this is how cells that
         were not in the join — a later proofreading batch, a held-out set — reach the
-        joined space; follow it with :meth:`project` or :meth:`project_labels`::
+        joined space; follow it with :meth:`project` or :meth:`project_labels`. A table
+        joined with ``align=`` runs the unit factors and every alignment since instead,
+        and returns all of its feature columns. Where the alignment made latent columns,
+        the features it started from are returned as the joined table holds them. Every
+        cell then needs a finite value in every aligned feature::
 
             ft.project_labels(ft.harmonize(new_cells, "v1dd"), "subclass")
 
@@ -6100,7 +6174,8 @@ class FeatureTable:
         ------
         ValueError
             If the table was not joined, features are missing, strata are needed but
-            absent, or a stratum was never mapped for that dataset.
+            absent, a stratum was never mapped for that dataset, a cell to be aligned has
+            a missing or infinite value, or the table's alignment cannot map new cells (:class:`~cellpax.Precomputed`).
         KeyError
             If ``dataset`` is not one of the joined datasets.
         """
@@ -6108,6 +6183,7 @@ class FeatureTable:
         if dataset not in join.datasets:
             raise KeyError(f"unknown dataset {dataset!r}; joined: {join.datasets}")
         cols = join.features
+        out_cols = [c for _, columns in join.views for c in columns]
         is_frame = isinstance(data, pl.DataFrame)
         if is_frame:
             missing = [c for c in cols if c not in data.columns]
@@ -6122,7 +6198,10 @@ class FeatureTable:
                     f"{cols}; got shape {matrix.shape} — pass a polars frame to match "
                     f"by name"
                 )
-        if dataset == join.reference:
+        factors = join.units.get(dataset, {})
+        if factors:
+            matrix = matrix * np.array([factors.get(c, 1.0) for c in cols])
+        if dataset == join.reference or not join.scalers:
             out = matrix
         else:
             groups = self._harmonize_strata(join, data, dataset, strata, len(matrix))
@@ -6138,14 +6217,193 @@ class FeatureTable:
                         f"{sorted(str(s) for d, s in join.scalers if d == dataset)}"
                     )
                 out[rows] = ref.inverse_transform(own.transform(matrix[rows]))
+        # features a latent alignment started from, which stay as plain columns
+        plain: dict[str, np.ndarray] = {}
+        if join.stages:
+            values = {c: out[:, j] for j, c in enumerate(cols)}
+            if is_frame and join.stages[0][0].latent:
+                plain = {
+                    c: data[c].cast(pl.Float64).to_numpy() * k
+                    for c, k in factors.items()
+                    if c not in values and c in data.columns
+                }
+            for views in join.stages:
+                if views[0].latent:
+                    plain |= values
+                mapped: dict[str, np.ndarray] = {}
+                for view in views:
+                    mapped |= view.apply(values, dataset)
+                values = mapped
+            out = np.column_stack([values[c] for c in out_cols])
         if not is_frame:
             return out
+        made = plain | {c: out[:, j] for j, c in enumerate(out_cols)}
         return data.with_columns(
             [
-                pl.Series(c, out[:, j], dtype=pl.Float64, nan_to_null=True)
-                for j, c in enumerate(cols)
+                pl.Series(c, column, dtype=pl.Float64, nan_to_null=True)
+                for c, column in made.items()
             ]
         )
+
+    def alignment(self, reference: str | None = None) -> "FittedAlignment":
+        """The fitted alignment behind a table joined with ``align=``.
+
+        Parameters
+        ----------
+        reference : str, optional
+            Which direction, for a symmetric join. Defaults to the primary one.
+
+        Returns
+        -------
+        FittedAlignment
+            The latest fit: the one :meth:`realign` made, on a realigned table.
+        """
+        join = self._require_join()
+        if not join.stages:
+            raise ValueError("this table was joined with scalers, not an alignment")
+        for view in join.stages[-1]:
+            if view.reference == (reference or join.stages[-1][0].reference):
+                return view.fitted
+        raise KeyError(
+            f"no alignment into {reference!r}; have {[r for r, _ in join.views]}"
+        )
+
+    def aligned_columns(
+        self,
+        columns: str | FeatureCollection | Sequence[str] | None = None,
+        *,
+        reference: str | None = None,
+    ) -> list[str]:
+        """The columns holding the features in one dataset's units.
+
+        A symmetric join keeps one copy of every feature per dataset. The primary copy
+        has the plain names; this names the others, or picks one copy out of a
+        collection that spans them all.
+
+        Parameters
+        ----------
+        columns : str, FeatureCollection, sequence of str, or None
+            Which features. ``None`` is every feature.
+        reference : str, optional
+            Whose units. Defaults to the primary dataset.
+
+        Returns
+        -------
+        list of str
+            One column per feature.
+        """
+        views = self._require_join().views
+        by_reference = dict(views)
+        wanted = views[0][0] if reference is None else reference
+        if wanted not in by_reference:
+            raise KeyError(f"no copy in {wanted!r} units; have {list(by_reference)}")
+        position = {c: j for _, cols in views for j, c in enumerate(cols)}
+        chosen = self._resolve_columns(columns)
+        outside = [c for c in chosen if c not in position]
+        if outside:
+            raise ValueError(f"not aligned features: {outside}")
+        return [
+            by_reference[wanted][j]
+            for j in dict.fromkeys(position[c] for c in chosen).keys()
+        ]
+
+    def realign(
+        self,
+        mask: str | None = None,
+        *,
+        align: "Alignment",
+        strata: str | None = None,
+        fit_mask: str | None = None,
+        columns: str | FeatureCollection | Sequence[str] | None = None,
+    ) -> "FeatureTable":
+        """Align again within one group of cells, as a new table.
+
+        An alignment over a whole class fits what its cell types have in common. Within
+        one of them the datasets can still differ, and finer correspondences may be
+        known. This fits a second alignment on a mask's cells, on top of the joined
+        values. On a symmetric join every copy is realigned in its own dataset's units.
+
+        Parameters
+        ----------
+        mask : str, optional
+            Cells the new table holds. ``None`` keeps all of them.
+        align : Alignment
+            The alignment to fit.
+        strata : str, optional
+            Column naming the groups the datasets share, null where a cell has none.
+        fit_mask : str, optional
+            Fit on these cells only; every cell of ``mask`` is mapped.
+        columns : str, FeatureCollection, sequence of str, or None
+            Features to keep and align; name the primary copy or a whole collection.
+
+        Returns
+        -------
+        FeatureTable
+            The mask's cells under the same ids, with their metadata, masks, labels and
+            the collections whose features are all kept. Embeddings, clusterings and
+            spaces are not carried.
+        """
+        from cellpax.datasets import _realign
+
+        return _realign(
+            self,
+            mask,
+            align=align,
+            strata=strata,
+            fit_mask=fit_mask,
+            columns=None if columns is None else self.aligned_columns(columns),
+        )
+
+    def add_balanced_mask(
+        self,
+        name: str,
+        *,
+        by: str | None = None,
+        based_on: str | None = None,
+        n_per_group: int | None = None,
+        seed: int = 0,
+    ) -> "FeatureTable":
+        """Define a mask holding an equal random number of cells from every group.
+
+        For fitting a space the datasets contribute to equally: fit it on this mask,
+        then pass it to ``cluster`` or ``embed`` for all the cells.
+
+        Parameters
+        ----------
+        name : str
+            New mask name.
+        by : str, optional
+            Grouping column. Defaults to a joined table's dataset column.
+        based_on : str, optional
+            Draw from this mask's cells only.
+        n_per_group : int, optional
+            Cells per group, at most the smallest group's count, which is the default.
+        seed : int, default 0
+            Seed of the draw.
+
+        Returns
+        -------
+        FeatureTable
+            This table with the mask added.
+        """
+        by = by or self.dataset_column
+        if by is None:
+            raise ValueError("by= is needed on a table that was not joined")
+        inside = self.mask_series(based_on or _DEFAULT_MASK)
+        values = self._df[by]
+        pools = [
+            np.flatnonzero((inside & (values == g).fill_null(False)).to_numpy())
+            for g in values.filter(inside).drop_nulls().unique(maintain_order=True)
+        ]
+        if not pools:
+            raise ValueError(f"no cell of {based_on or _DEFAULT_MASK!r} has a {by!r}")
+        n = min(len(p) for p in pools)
+        n = min(n, n_per_group) if n_per_group else n
+        rng = np.random.default_rng(seed)
+        chosen = np.zeros(self._df.height, dtype=bool)
+        for pool in pools:
+            chosen[rng.choice(pool, size=n, replace=False)] = True
+        return self.add_mask(name, chosen)
 
     @staticmethod
     def _harmonize_strata(

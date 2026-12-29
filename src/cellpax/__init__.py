@@ -15,6 +15,14 @@ from cellpax_loky_compat import apply as _apply_loky_tracker_compat
 # cellpax_loky_compat.
 _apply_loky_tracker_compat()
 
+from cellpax.alignment import (
+    Alignment,
+    AnchoredCoral,
+    Coral,
+    FittedAlignment,
+    LinearAlignment,
+    Precomputed,
+)
 from cellpax.assign import (
     Assignment,
     conditional_prediction_set,
@@ -107,16 +115,20 @@ from cellpax.validate import (
 __version__ = "0.0.1"
 
 __all__ = [
+    "Alignment",
+    "AnchoredCoral",
     "Assignment",
     "BridgeScore",
     "Carry",
     "Clustering",
+    "Coral",
     "CutSuggestion",
     "Comparison",
     "ConsensusHierarchy",
     "EmbeddingView",
     "FeatureCollection",
     "FeatureTable",
+    "FittedAlignment",
     "FittedEmbedding",
     "FittedScaler",
     "FittedSpace",
@@ -125,8 +137,10 @@ __all__ = [
     "IdentityScaler",
     "Label",
     "LabelSet",
+    "LinearAlignment",
     "Partitions",
     "PercentileClipper",
+    "Precomputed",
     "Propagation",
     "Recovery",
     "RecoveryScore",

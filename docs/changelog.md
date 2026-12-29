@@ -2,6 +2,36 @@
 
 ## Unreleased — conformal assignment
 
+- **`join_datasets(align=...)`** aligns all features together instead of one at a time,
+  so how they vary together is matched too. **`Coral`** matches overall covariance;
+  **`AnchoredCoral`** uses within-group statistics of the groups named by `strata=` and
+  fixes the rotation from their means; **`Precomputed`** takes coordinates made
+  elsewhere; any **`Alignment`** subclass plugs in, including one whose output is a
+  latent space (`output = "latent"`). `symmetric=True` aligns in every direction and
+  keeps a copy of the features in each dataset's units (`ft.aligned_columns`). The
+  datasets share one list of `ihs`-transformed features. `scaler_factory=` is now
+  optional: pass it or `align=`.
+- **`ft.realign(mask, align=...)`** aligns again within one group of cells, as a new
+  table. `harmonize` replays every step, and the fitted maps are saved.
+- **`join_datasets(mask=, units=)`** join a subset of cells, and bring features held in
+  different units onto one before any transform.
+- **`ft.cluster(balance=, prior=, prior_strength=)`**: a neighbour graph with an equal
+  share of neighbours from each dataset, and labels that nudge its edge weights.
+  `kneighbor_graph` takes `groups=`. **`ft.add_balanced_mask`** draws equal numbers of
+  cells per dataset, to fit a space on.
+- **Consensus clustering no longer builds the cell-by-cell matrix unless something
+  reads it.** `ft.cluster` and `Clustering.restrict` keep the runs and derive the matrix
+  on first use, as a reload already did. For a `Clustering` of `COLLAPSE_MIN_CELLS`
+  (15,000) cells or more, `linkage` is built from the runs by the new
+  **`linkage_from_partitions`**: cells with the same label in every run are merged first
+  and the tree is built over the unique label patterns, weighted by size. Memory is
+  quadratic in the patterns rather than the cells (36,725 cells over 80 coarse runs:
+  1,084 patterns, about 1 GB peak where the matrix route needed over 40 GB). The tree is
+  the same up to the order tied merges are taken in; smaller clusterings keep the matrix
+  route and reproduce earlier trees exactly. `soft_labels`, `consensus_strength`,
+  `sorted_matrix` and an unnormalized `max_value` are answered from the runs too.
+  `soft_labels` on a normalized consensus whose runs dropped cells, `boundary_report`
+  and `similarity_matrix` itself still build the matrix.
 - **`ft.define_space(name, mask, columns=, scaler=, weights=, boost=, ...)`** declares a
   named space; every `space=` consumer (`cluster`, `embed`, `propagate_labels`,
   `project_labels`, `neighborhood_purity`, `triage_labels`, `boundary_report`,
